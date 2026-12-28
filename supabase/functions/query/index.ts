@@ -1,5 +1,12 @@
-import { createClient } from 'npm:@supabase/supabase-js@2';
+import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2';
 import { handleQueryRequest } from '../_shared/queryHandler.ts';
+import {
+  evaluateCors,
+  parseAllowedOrigins,
+  type RateLimitBlockStatus,
+  type RateLimitDecision,
+  type RateLimiter,
+} from '../_shared/security.ts';
 import type {
   IngestRepository,
   IngestResponse,
@@ -8,20 +15,16 @@ import type {
   QueryResponse,
 } from '../_shared/types.ts';
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'content-type, x-ingest-key, authorization',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-};
-
-function createSupabaseRepo(): IngestRepository {
+function createSupabaseClient() {
   const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 
-  const supabase = createClient(supabaseUrl, serviceRoleKey, {
+  return createClient(supabaseUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
+}
 
+function createSupabaseRepo(supabase: SupabaseClient): IngestRepository {
   return {
     async ingestBatch(
       _userId: string,
@@ -53,9 +56,51 @@ function createSupabaseRepo(): IngestRepository {
   };
 }
 
+function createSupabaseRateLimiter(supabase: SupabaseClient): RateLimiter {
+  return {
+    async checkLimit(bucketKey, maxRequests, windowSeconds, blockSeconds = 0) {
+      const { data, error } = await supabase.rpc('check_rate_limit', {
+        p_bucket_key: bucketKey,
+        p_max_requests: maxRequests,
+        p_window_seconds: windowSeconds,
+        p_block_seconds: blockSeconds,
+      });
+      if (error) throw new Error(error.message);
+      return data as RateLimitDecision;
+    },
+    async peekBlock(bucketKey) {
+      const { data, error } = await supabase.rpc('peek_rate_limit_block', {
+        p_bucket_key: bucketKey,
+      });
+      if (error) throw new Error(error.message);
+      return data as RateLimitBlockStatus;
+    },
+  };
+}
+
 Deno.serve(async (req: Request) => {
+  const allowedOrigins = parseAllowedOrigins(Deno.env.get('ALLOWED_ORIGINS'));
+  const cors = evaluateCors(
+    req.headers.get('origin') ?? undefined,
+    allowedOrigins,
+    'GET, POST, OPTIONS'
+  );
+
+  if (!cors.allowed) {
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        error: 'Origen no permitido por la política CORS.',
+      }),
+      {
+        status: 403,
+        headers: { ...cors.headers, 'Content-Type': 'application/json; charset=utf-8' },
+      }
+    );
+  }
+
   if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
+    return new Response(null, { status: 204, headers: cors.headers });
   }
 
   let body: unknown = undefined;
@@ -72,7 +117,7 @@ Deno.serve(async (req: Request) => {
           }),
           {
             status: 400,
-            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' },
+            headers: { ...cors.headers, 'Content-Type': 'application/json; charset=utf-8' },
           }
         );
       }
@@ -84,14 +129,21 @@ Deno.serve(async (req: Request) => {
     ownerUserId: Deno.env.get('OWNER_USER_ID') ?? '',
   };
 
+  const supabase = createSupabaseClient();
   const result = await handleQueryRequest(
     { method: req.method, headers: req.headers, url: req.url, body },
     env,
-    createSupabaseRepo()
+    createSupabaseRepo(supabase),
+    new Date(),
+    createSupabaseRateLimiter(supabase)
   );
 
   return new Response(JSON.stringify(result.body), {
     status: result.status,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json; charset=utf-8' },
+    headers: {
+      ...cors.headers,
+      ...(result.headers ?? {}),
+      'Content-Type': 'application/json; charset=utf-8',
+    },
   });
 });

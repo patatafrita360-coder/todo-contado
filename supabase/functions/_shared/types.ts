@@ -161,6 +161,7 @@ export interface HandlerRequest {
 export interface HandlerResult<T = unknown> {
   status: number;
   body: T;
+  headers?: Record<string, string>;
 }
 
 export interface HandlerEnv {

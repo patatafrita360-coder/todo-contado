@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { handleIngestRequest } from '../../supabase/functions/_shared/ingestHandler';
 import { handleQueryRequest } from '../../supabase/functions/_shared/queryHandler';
+import {
+  DEFAULT_ALLOWED_ORIGINS,
+  evaluateCors,
+  parseAllowedOrigins,
+  type RateLimiter,
+} from '../../supabase/functions/_shared/security';
 import type {
   CategoryMode,
   CategoryType,
@@ -666,5 +672,202 @@ describe('API de Muse — ingest y query', () => {
     expect(colorBody.totals[0].value_breakdown).toEqual([
       { value_text: 'rojo', occurrences: 2, days_with_value: 2 },
     ]);
+  });
+});
+
+class InMemoryRateLimiter implements RateLimiter {
+  private buckets = new Map<
+    string,
+    { windowStart: number; count: number; blockedUntil: number }
+  >();
+  private nowMs = Date.now();
+
+  advance(ms: number) {
+    this.nowMs += ms;
+  }
+
+  async peekBlock(bucketKey: string) {
+    const row = this.buckets.get(bucketKey);
+    if (row && row.blockedUntil > this.nowMs) {
+      return {
+        blocked: true,
+        retry_after_seconds: Math.ceil((row.blockedUntil - this.nowMs) / 1000),
+      };
+    }
+    return { blocked: false, retry_after_seconds: 0 };
+  }
+
+  async checkLimit(
+    bucketKey: string,
+    maxRequests: number,
+    windowSeconds: number,
+    blockSeconds = 0
+  ) {
+    const existing = this.buckets.get(bucketKey);
+    if (existing && existing.blockedUntil > this.nowMs) {
+      return {
+        allowed: false,
+        remaining: 0,
+        limit: maxRequests,
+        retry_after_seconds: Math.ceil((existing.blockedUntil - this.nowMs) / 1000),
+      };
+    }
+
+    if (!existing || existing.windowStart + windowSeconds * 1000 <= this.nowMs) {
+      this.buckets.set(bucketKey, {
+        windowStart: this.nowMs,
+        count: 1,
+        blockedUntil: 0,
+      });
+      return {
+        allowed: true,
+        remaining: Math.max(0, maxRequests - 1),
+        limit: maxRequests,
+        retry_after_seconds: 0,
+      };
+    }
+
+    existing.count += 1;
+    if (existing.count > maxRequests) {
+      const rem = Math.ceil(
+        (existing.windowStart + windowSeconds * 1000 - this.nowMs) / 1000
+      );
+      const block = Math.max(blockSeconds, rem);
+      existing.blockedUntil = this.nowMs + block * 1000;
+      return {
+        allowed: false,
+        remaining: 0,
+        limit: maxRequests,
+        retry_after_seconds: block,
+      };
+    }
+
+    return {
+      allowed: true,
+      remaining: Math.max(0, maxRequests - existing.count),
+      limit: maxRequests,
+      retry_after_seconds: 0,
+    };
+  }
+}
+
+describe('Seguridad — CORS y Rate Limiting', () => {
+  it('permite solo el dominio de la app y peticiones servidor-a-servidor sin Origin', () => {
+    const allowed = parseAllowedOrigins('https://patatafrita360-coder.github.io/');
+    expect(allowed).toEqual(DEFAULT_ALLOWED_ORIGINS);
+    // Nunca permite wildcard *
+    expect(parseAllowedOrigins('*')).toEqual(DEFAULT_ALLOWED_ORIGINS);
+
+    const okOrigin = evaluateCors(
+      'https://patatafrita360-coder.github.io',
+      allowed,
+      'POST, OPTIONS'
+    );
+    expect(okOrigin.allowed).toBe(true);
+    expect(okOrigin.headers['Access-Control-Allow-Origin']).toBe(
+      'https://patatafrita360-coder.github.io'
+    );
+
+    const evilOrigin = evaluateCors('https://evil.example', allowed, 'POST, OPTIONS');
+    expect(evilOrigin.allowed).toBe(false);
+    expect(evilOrigin.headers['Access-Control-Allow-Origin']).toBeUndefined();
+
+    const serverToServer = evaluateCors(undefined, allowed, 'POST, OPTIONS');
+    expect(serverToServer.allowed).toBe(true);
+  });
+
+  it('bloquea fuerza bruta con 429 y Retry-After tras 5 intentos fallidos', async () => {
+    const repo = new InMemoryIngestRepository();
+    const limiter = new InMemoryRateLimiter();
+
+    for (let i = 0; i < 5; i++) {
+      const res = await handleIngestRequest(
+        {
+          method: 'POST',
+          headers: { 'x-ingest-key': 'bad-key', 'x-forwarded-for': '203.0.113.10' },
+          body: {},
+        },
+        ENV,
+        repo,
+        limiter
+      );
+      expect(res.status).toBe(401);
+    }
+
+    // 6.º intento fallido dispara bloqueo 429
+    const blocked = await handleIngestRequest(
+      {
+        method: 'POST',
+        headers: { 'x-ingest-key': 'bad-key', 'x-forwarded-for': '203.0.113.10' },
+        body: {},
+      },
+      ENV,
+      repo,
+      limiter
+    );
+    expect(blocked.status).toBe(429);
+    expect(Number(blocked.headers?.['Retry-After'])).toBeGreaterThan(0);
+
+    // Mientras dura el bloqueo, incluso con clave válida devuelve 429
+    const blockedValid = await handleQueryRequest(
+      {
+        method: 'GET',
+        headers: { 'x-ingest-key': ENV.ingestKey, 'x-forwarded-for': '203.0.113.10' },
+        url: 'https://example.supabase.co/functions/v1/query?from=2027-01-01&to=2027-01-31',
+      },
+      ENV,
+      repo,
+      new Date(),
+      limiter
+    );
+    expect(blockedValid.status).toBe(429);
+
+    // Otra IP no se ve afectada
+    const otherIp = await handleQueryRequest(
+      {
+        method: 'GET',
+        headers: { 'x-ingest-key': ENV.ingestKey, 'x-forwarded-for': '198.51.100.5' },
+        url: 'https://example.supabase.co/functions/v1/query?from=2027-01-01&to=2027-01-31',
+      },
+      ENV,
+      repo,
+      new Date(),
+      limiter
+    );
+    expect(otherIp.status).toBe(200);
+  });
+
+  it('aplica límite general de 60 peticiones por minuto por IP y endpoint', async () => {
+    const repo = new InMemoryIngestRepository();
+    const limiter = new InMemoryRateLimiter();
+
+    for (let i = 0; i < 60; i++) {
+      const res = await handleQueryRequest(
+        {
+          method: 'GET',
+          headers: { 'x-ingest-key': ENV.ingestKey, 'x-forwarded-for': '198.51.100.99' },
+          url: 'https://example.supabase.co/functions/v1/query?from=2027-01-01&to=2027-01-31',
+        },
+        ENV,
+        repo,
+        new Date(),
+        limiter
+      );
+      expect(res.status).toBe(200);
+    }
+
+    const overflow = await handleQueryRequest(
+      {
+        method: 'GET',
+        headers: { 'x-ingest-key': ENV.ingestKey, 'x-forwarded-for': '198.51.100.99' },
+        url: 'https://example.supabase.co/functions/v1/query?from=2027-01-01&to=2027-01-31',
+      },
+      ENV,
+      repo,
+      new Date(),
+      limiter
+    );
+    expect(overflow.status).toBe(429);
+    expect(Number(overflow.headers?.['Retry-After'])).toBeGreaterThan(0);
   });
 });
