@@ -1,0 +1,25 @@
+# Configuración local/despliegue de Supabase CLI para «Todo Contado»
+# Ref: https://supabase.com/docs/guides/cli/config
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[auth]
+enabled = true
+site_url = "http://localhost:5173"
+additional_redirect_urls = ["https://localhost:5173"]
+jwt_expiry = 3600
+enable_signup = false
+
+# IMPORTANTE: Estas dos Edge Functions NO usan JWT de sesión de usuario.
+# En su lugar, validan la cabecera secreta `x-ingest-key` en tiempo constante.
+# Al desplegarlas con CLI, usar también --no-verify-jwt como seguridad adicional.
+[functions.ingest]
+verify_jwt = false
+
+[functions.query]
+verify_jwt = false
